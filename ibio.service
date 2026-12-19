@@ -1,0 +1,35 @@
+[Unit]
+Description=IBIO Discord music bot
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/ibio.env
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+User=ibio
+WorkingDirectory=/opt/ibio
+EnvironmentFile=/etc/ibio.env
+Environment=IBIO_DB=/var/lib/ibio/favorites.db
+Environment=OPENBLAS_NUM_THREADS=1
+ExecStart=/opt/ibio/.venv/bin/python -B IBIO.py
+Restart=on-failure
+RestartSec=20
+StateDirectory=ibio
+StateDirectoryMode=0700
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+MemoryMax=300M
+CPUQuota=50%
+TasksMax=64
+Nice=10
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

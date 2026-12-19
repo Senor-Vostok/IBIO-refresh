@@ -1,0 +1,4 @@
+discord.py[voice]==2.7.1
+yt-dlp[default]==2026.12.12
+nodejs-wheel-binaries==24.19.0
+imageio-ffmpeg==0.8.2
