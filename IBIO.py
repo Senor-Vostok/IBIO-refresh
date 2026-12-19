@@ -6,7 +6,7 @@ from collections import defaultdict
 import discord
 from discord import app_commands
 
-from music import Player, SourceError, alternatives, favorites, normalize, resolve, slots, youtube_title
+from music import Player, SourceError, alternatives, favorites, normalize, original_link, resolve, slots, youtube_title
 from yt_dlp.utils import DownloadError
 
 
@@ -85,7 +85,9 @@ async def offer_versions(i, target, reason):
         selected = matches[int(menu.values[0])]
         await interaction.response.edit_message(content="Загружаю выбранный трек…", view=None)
         try:
-            track = await resolve(selected.url)
+            recording = await resolve(selected.url)
+            video = normalize(target).rsplit("=", 1)[1]
+            track = recording.with_origin(target, title, f"https://i.ytimg.com/vi/{video}/hqdefault.jpg")
             link = await enqueue(interaction, track)
             text = f"Добавлено · **{discord.utils.escape_markdown(track.title)}**\n[Открыть плеер]({link})"
         except (SourceError, ValueError) as error:
@@ -106,10 +108,10 @@ async def add(i, query):
         track = await resolve(query)
     except SourceError as error:
         if target.startswith("https://www.youtube.com/watch?"):
-            return await offer_versions(i, target, str(error))
+            return await offer_versions(i, original_link(query, target), str(error))
         raise
     link = await enqueue(i, track)
-    label = "Найдено на YouTube и добавлено" if target.startswith("https://song.link/") else "Добавлено"
+    label = f"Добавлено · {track.platform}"
     await i.followup.send(f"{label} · **{discord.utils.escape_markdown(track.title)}**\n[Открыть плеер]({link})", ephemeral=True)
 
 
@@ -198,8 +200,7 @@ def card(p):
         return embed
     paused = p.voice.is_paused()
     state = "Пауза" if paused else "Сейчас играет" if p.voice.is_playing() else "Загрузка…"
-    source = "SoundCloud" if track.url.startswith("https://soundcloud.com/") else "YouTube"
-    info = [source]
+    info = [track.platform]
     if track.duration:
         info.append(duration(track.duration))
     if p.repeat:
@@ -290,7 +291,7 @@ async def queue_page(i, page=0, edit=False):
     embed = discord.Embed(title=f"Очередь  ·  {len(tracks)}", color=0x8B83FF,
                           description=queue_lines(tracks[start:start + 10], start) or "Дальше треков нет.")
     if p.current:
-        embed.set_author(name=f"Сейчас  /  {p.current.title}")
+        embed.set_author(name=f"Сейчас  /  {p.current.title[:240]}")
     embed.set_footer(text=f"Страница {page + 1} из {pages}")
     view = View(timeout=300)
     for label, target in [("Назад", page - 1), ("Далее", page + 1)]:

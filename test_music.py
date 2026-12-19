@@ -222,3 +222,43 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("названием", self.send.await_args.args[0])
             audio.return_value.cleanup.assert_called_once()
             self.voice.disconnect.assert_awaited_once()
+
+    async def test_source_card_and_favorites(self):
+        import music
+        video = "https://www.youtube.com/watch?v=fHI8X4OXluQ"
+        self.p.voice = self.voice
+        links = [("https://open.spotify.com/track/0VjIjW4GlUZAMYd2vXMi3b", "Spotify"),
+                 ("https://music.yandex.ru/album/10198289/track/60292250", "Яндекс Музыка")]
+        with tempfile.TemporaryDirectory() as d, patch.dict("os.environ", IBIO_DB=d+"/test.db"):
+            for url, platform in links:
+                with patch("music.urlopen") as fetch, patch("music.yt_dlp.YoutubeDL") as client:
+                    fetch.return_value.__enter__.return_value.read.return_value = (
+                        b'<title>Blinding Lights by The Weeknd</title>'
+                        b'<meta property="og:image" content="https://example.com/art"/>')
+                    client.return_value.__enter__.return_value.extract_info.side_effect = [
+                        {"entries": [{"title": "The Weeknd - Blinding Lights", "id": "fHI8X4OXluQ"}]},
+                        {"id": "fHI8X4OXluQ", "title": "YouTube recording", "duration": 198,
+                         "thumbnail": "https://example.com/video", "url": "https://a.googlevideo.com/audio"}]
+                    track = music.extract(url + "?si=secret", False)
+                self.p.current = track
+                embed = IBIO.card(self.p)
+                self.assertEqual(embed.title, "The Weeknd — Blinding Lights")
+                self.assertEqual(embed.url, url)
+                self.assertEqual(embed.thumbnail.url, "https://example.com/art")
+                self.assertEqual(embed.description, platform + "  ·  3:18")
+                self.assertEqual(track.playback_url, video)
+                self.assertEqual(track.stream_url, "https://a.googlevideo.com/audio")
+                self.assertEqual(favorites(1, track)[0].url, url)
+            self.assertEqual(len(favorites(1)), 2)
+
+    async def test_fallback_refresh_uses_playback_url(self):
+        original = "https://music.youtube.com/watch?v=abcdefghijk"
+        audio_link = "https://soundcloud.com/artist/song"
+        self.track = Track(audio_link, "Alternative").with_origin(original, "Original", "")
+        self.assertEqual(self.track.platform, "YouTube Music")
+        self.assertEqual(self.track.url, original)
+        with patch("music.resolve", return_value="fresh") as resolve, patch("music.audio"):
+            self.voice.play.side_effect = lambda src, after: after(None)
+            await self.add()
+            await asyncio.wait_for(self.p.task, 2)
+            resolve.assert_awaited_once_with(audio_link, True)

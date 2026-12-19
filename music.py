@@ -10,7 +10,7 @@ from urllib.parse import urlencode
 import time
 from collections import deque
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from urllib.parse import parse_qs, urlsplit
 
 import discord
@@ -31,6 +31,33 @@ class Track:
     cover: str = ""
     stream_url: str = field(default="", repr=False, compare=False)
     valid_until: float = field(default=0, repr=False, compare=False)
+
+    playback_url: str = ""
+
+    @property
+    def platform(self):
+        host = urlsplit(self.url).hostname or ""
+        if host.startswith("music.yandex."):
+            return "Яндекс Музыка"
+        return {"open.spotify.com": "Spotify", "music.youtube.com": "YouTube Music",
+                "soundcloud.com": "SoundCloud"}.get(host, "YouTube")
+
+    def with_origin(self, link, title, cover):
+        return replace(self, url=link, title=title, cover=cover,
+                       playback_url=self.playback_url or self.url)
+
+
+def original_link(query, target):
+    """Build the public link from validated IDs, without share tokens."""
+    if target.startswith("https://song.link/s/"):
+        return "https://open.spotify.com/track/" + target.rsplit("/", 1)[1]
+    raw = query.strip()
+    parts = urlsplit(raw if "://" in raw else "https://" + raw)
+    if target.startswith("https://song.link/ya/"):
+        return f"https://{parts.hostname}{parts.path}"
+    if parts.hostname == "music.youtube.com":
+        return target.replace("www.youtube.com", "music.youtube.com")
+    return target
 
 
 def normalize(query):
@@ -149,7 +176,9 @@ def song_info(link):
     title, _, artist = unescape(match[1] if match else "").rpartition(" by ")
     if not artist.strip() or not title.strip():
         raise ValueError("Не удалось определить трек. Укажите исполнителя и название через yt:.")
-    return title.strip()[:150], artist.strip()[:120]
+    image = re.search(r'<meta property="og:image" content="(https://[^"]+)"', html, re.I)
+    cover = unescape(image[1]) if image and len(image[1]) < 2048 else ""
+    return title.strip()[:150], artist.strip()[:120], cover
 
 
 def select_recording(entries, title, artist):
@@ -173,6 +202,7 @@ def select_recording(entries, title, artist):
 
 def extract(query, stream):
     target = normalize(query)
+    origin = original_link(query, target) if target.startswith("https://") else None
     song = song_info(target) if target.startswith("https://song.link/") else None
     if song:
         target = f"ytsearch5:{song[1]} {song[0]} audio"
@@ -193,8 +223,12 @@ def extract(query, stream):
             raise SourceError("SoundCloud" if soundcloud else "YouTube", error) from None
         if "entries" in data:
             if song:
-                selected = select_recording(data["entries"], *song)
-                return extract("https://youtu.be/" + selected["id"], stream)
+                title, artist, cover = song
+                selected = select_recording(data["entries"], title, artist)
+                recording = extract("https://youtu.be/" + selected["id"], stream)
+                if stream:
+                    return recording
+                return recording.with_origin(origin, f"{artist} — {title}"[:240], cover)
             data = next(iter(data["entries"]), None)
         if not data:
             raise ValueError("Ничего не найдено.")
@@ -211,7 +245,7 @@ def extract(query, stream):
         covers = [data.get("thumbnail")] + [
             t.get("url") for t in reversed(data.get("thumbnails") or [])]
         cover = next((u for u in covers if u and u.startswith("https://") and len(u) < 2048), "")
-        return Track(normalize(link), data["title"][:150], int(data.get("duration") or 0), cover,
+        return Track(origin or normalize(link), data["title"][:150], int(data.get("duration") or 0), cover,
                      url, time.monotonic() + 60)
 
 
@@ -326,7 +360,7 @@ class Player:
                 start = time.monotonic()
                 url = self.current.stream_url if start < self.current.valid_until else ""
                 if not url:
-                    url = await resolve(self.current.url, True)
+                    url = await resolve(self.current.playback_url or self.current.url, True)
                 loop = asyncio.get_running_loop()
                 done = loop.create_future()
 
