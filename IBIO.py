@@ -6,7 +6,8 @@ from collections import defaultdict
 import discord
 from discord import app_commands
 
-from music import Player, favorites, normalize, resolve
+from music import Player, SourceError, alternatives, favorites, normalize, resolve, slots, youtube_title
+from yt_dlp.utils import DownloadError
 
 
 class Bot(discord.Client):
@@ -32,7 +33,12 @@ players = defaultdict(Player)
 async def failure(i, error):
     error = getattr(error, "original", error)
     logging.warning("Command failure (%s)", type(error).__name__)
-    msg = str(error) if isinstance(error, ValueError) else "Не удалось выполнить команду. Проверьте права бота и доступность трека."
+    if isinstance(error, ValueError):
+        msg = str(error)
+    elif isinstance(error, discord.Forbidden):
+        msg = "Discord запретил действие. Проверьте права бота в канале."
+    else:
+        msg = "Не удалось выполнить команду. Попробуйте ещё раз."
     if i.response.is_done():
         await i.followup.send(msg, ephemeral=True)
     else:
@@ -57,18 +63,63 @@ def access(i):
     return p, channel
 
 
+async def offer_versions(i, target, reason):
+    async with slots:
+        title = await asyncio.to_thread(youtube_title, target)
+        try:
+            matches = await asyncio.to_thread(alternatives, title) if title else []
+        except (DownloadError, OSError, ValueError):
+            matches = []
+    if not matches:
+        await i.followup.send(f"{reason} Попробуйте /play с названием трека или ссылкой SoundCloud.",
+                              ephemeral=True)
+        return
+    view = View(timeout=180)
+    menu = discord.ui.Select(placeholder="Выбрать версию с SoundCloud", options=[
+        discord.SelectOption(label=t.title[:100], value=str(n),
+                             description=((duration(t.duration) + " · ") if t.duration else "")
+                             + t.url.split("/")[3][:70]) for n, t in enumerate(matches)])
+
+    async def choose(interaction):
+        access(interaction)
+        selected = matches[int(menu.values[0])]
+        await interaction.response.edit_message(content="Загружаю выбранный трек…", view=None)
+        try:
+            track = await resolve(selected.url)
+            link = await enqueue(interaction, track)
+            text = f"Добавлено · **{discord.utils.escape_markdown(track.title)}**\n[Открыть плеер]({link})"
+        except (SourceError, ValueError) as error:
+            text = str(error)
+        await interaction.edit_original_response(content=text)
+
+    menu.callback = choose
+    view.add_item(menu)
+    await i.followup.send(f"{reason}\nПо названию **{discord.utils.escape_markdown(title)}** "
+                          "нашлись записи на SoundCloud. Выберите одну для очереди.", view=view, ephemeral=True)
+
+
 async def add(i, query):
     access(i)
-    normalize(query)
+    target = normalize(query)
     await i.response.defer(thinking=True, ephemeral=True)
-    track = await resolve(query)
+    try:
+        track = await resolve(query)
+    except SourceError as error:
+        if target.startswith("https://www.youtube.com/watch?"):
+            return await offer_versions(i, target, str(error))
+        raise
+    link = await enqueue(i, track)
+    label = "Найдено на YouTube и добавлено" if target.startswith("https://song.link/") else "Добавлено"
+    await i.followup.send(f"{label} · **{discord.utils.escape_markdown(track.title)}**\n[Открыть плеер]({link})", ephemeral=True)
+
+
+async def enqueue(i, track):
     p, channel = access(i)
     await p.enqueue(channel, track, i.channel.send)
-    link = await boards[i.guild_id].show(p, i.channel)
-    await i.followup.send(f"Добавлено · **{discord.utils.escape_markdown(track.title)}**\n[Открыть плеер]({link})", ephemeral=True)
+    return await boards[i.guild_id].show(p, i.channel)
 
 
-@tree.command(description="Добавить трек по названию или ссылке YouTube или SoundCloud")
+@tree.command(description="Название или ссылка на трек YouTube, SoundCloud, Spotify или Яндекс Музыки")
 @app_commands.guild_only()
 async def play(i: discord.Interaction, url: str):
     await add(i, url)
@@ -221,7 +272,7 @@ boards = defaultdict(Board)
 
 class Search(discord.ui.Modal, title="Добавить в очередь"):
     query = discord.ui.TextInput(label="Название или ссылка", max_length=400,
-                                 placeholder="Исполнитель и трек, SoundCloud или YouTube")
+                                 placeholder="YouTube, SoundCloud, Spotify или Яндекс Музыка")
 
     async def on_submit(self, interaction):
         await add(interaction, self.query.value)

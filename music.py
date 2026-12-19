@@ -3,7 +3,10 @@ import logging
 import os
 import re
 import sqlite3
-import subprocess
+import json
+from html import unescape
+from urllib.request import urlopen
+from urllib.parse import urlencode
 import time
 from collections import deque
 from contextlib import closing
@@ -33,8 +36,11 @@ class Track:
 def normalize(query):
     query = query.strip()
     if not query or len(query) > 400:
-        raise ValueError("Введите название или ссылку YouTube или SoundCloud до 400 символов.")
-    if query.startswith(("youtu.be/", "youtube.com/", "www.youtube.com/")):
+        raise ValueError("Введите название или ссылку на трек до 400 символов.")
+    if query.startswith("spotify:track:"):
+        query = "https://open.spotify.com/track/" + query[14:]
+    if query.startswith(("youtu.be/", "youtube.com/", "www.youtube.com/", "open.spotify.com/",
+                         "music.yandex.ru/", "music.youtube.com/")):
         query = "https://" + query
     if "://" not in query:
         provider = os.getenv("IBIO_SEARCH", "yt")
@@ -45,6 +51,16 @@ def normalize(query):
         return provider + "search1:" + query
     parts = urlsplit(query)
     path = parts.path.strip("/").split("/")
+    if parts.hostname == "open.spotify.com":
+        match = re.fullmatch(r"/(?:intl-[a-zA-Z-]+/)?track/([a-zA-Z0-9]{22})/?", parts.path)
+        if not match:
+            raise ValueError("Нужна ссылка на один трек Spotify.")
+        return "https://song.link/s/" + match[1]
+    if parts.hostname in ("music.yandex.ru", "music.yandex.com", "music.yandex.kz", "music.yandex.by"):
+        match = re.fullmatch(r"/(?:album/[0-9]+/)?track/([0-9]{1,14})/?", parts.path)
+        if not match:
+            raise ValueError("Нужна ссылка на один трек Яндекс Музыки.")
+        return "https://song.link/ya/" + match[1]
     if parts.hostname in ("soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"):
         if len(path) != 2 or not all(re.fullmatch(r"[a-zA-Z0-9_-]+", item) for item in path):
             raise ValueError("Нужна ссылка на один трек SoundCloud.")
@@ -58,7 +74,7 @@ def normalize(query):
         elif len(path) == 2 and path[0] in ("shorts", "live", "embed"):
             video = path[1]
     if not re.fullmatch(r"[a-zA-Z0-9_-]{11}", video):
-        raise ValueError("Нужна ссылка на одно видео YouTube, трек SoundCloud или название трека.")
+        raise ValueError("Нужна ссылка на трек YouTube, Spotify, Яндекс Музыки или SoundCloud.")
     return "https://www.youtube.com/watch?v=" + video
 
 
@@ -68,17 +84,115 @@ class Quiet:
     def error(self, msg): pass
 
 
+class SourceError(ValueError):
+    def __init__(self, source, error):
+        detail = str(error).lower()
+        reason = "unavailable"
+        if "confirm you" in detail or "sign in" in detail or "login required" in detail:
+            reason = "login"
+        elif "429" in detail:
+            reason = "limit"
+        elif "private video" in detail:
+            reason = "private"
+        self.source = source
+        log.warning("Source failure: %s (%s)", source, reason)
+        super().__init__({
+            "login": f"{source} запрашивает вход для воспроизведения.",
+            "limit": f"{source} временно ограничил запросы с сервера.",
+            "private": "Автор ограничил доступ к видео.",
+            "unavailable": f"Не удалось получить аудио с {source}."
+        }[reason])
+
+
+def youtube_title(link):
+    link = normalize(link)
+    if not link.startswith("https://www.youtube.com/watch?"):
+        return ""
+    try:
+        with urlopen("https://www.youtube.com/oembed?" + urlencode({"format": "json", "url": link}),
+                     timeout=4) as response:
+            title = json.loads(response.read(32768))["title"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+    return title[:150] if isinstance(title, str) else ""
+
+
+def alternatives(title):
+    cleaned = re.sub(r"(?i)[(\[][^)\]]*(?:official|lyrics|music video|visualizer|клип)[^)\]]*[)\]]", "", title)
+    query = " ".join(cleaned.split()) or title
+    with yt_dlp.YoutubeDL(dict(quiet=True, logger=Quiet(), cachedir=False, socket_timeout=5,
+                              retries=0, extractor_retries=0, extract_flat="in_playlist")) as dl:
+        data = dl.extract_info("scsearch5:" + query[:150], download=False)
+        results = []
+        for item in data.get("entries") or []:
+            if not item or not item.get("title"):
+                continue
+            try:
+                url = normalize(item.get("webpage_url") or "")
+            except ValueError:
+                continue
+            if url.startswith("https://soundcloud.com/"):
+                results.append(Track(url, item["title"][:150], int(item.get("duration") or 0)))
+        return results[:5]
+
+
+def song_info(link):
+    # Only canonical song.link paths built from validated track IDs reach here.
+    if not re.fullmatch(r"https://song\.link/(?:s/[a-zA-Z0-9]{22}|ya/[0-9]{1,14})", link):
+        raise ValueError("Некорректная ссылка на трек.")
+    try:
+        with urlopen(link, timeout=6) as response:
+            html = response.read(256000).decode("utf-8", "replace")
+    except OSError:
+        raise ValueError("Songlink недоступен. Укажите исполнителя и название через yt:.") from None
+    match = re.search(r"<title[^>]*>([^<]+)</title>", html, re.I)
+    title, _, artist = unescape(match[1] if match else "").rpartition(" by ")
+    if not artist.strip() or not title.strip():
+        raise ValueError("Не удалось определить трек. Укажите исполнителя и название через yt:.")
+    return title.strip()[:150], artist.strip()[:120]
+
+
+def select_recording(entries, title, artist):
+    def words(value):
+        return set(re.findall(r"[^_\W]+", value.casefold().replace("ё", "е")))
+
+    for item in entries:
+        if not item:
+            continue
+        tags = words(item.get("title") or "") | words(item.get("uploader") or item.get("channel") or "")
+        if not tags.intersection(words(artist)):
+            continue
+        if not words(title) or len(tags & words(title)) < len(words(title)) * 0.75:
+            continue
+        variants = {"cover", "remix", "karaoke", "slowed", "sped", "кавер", "ремикс", "live"}
+        if (tags & variants) - words(title + " " + artist):
+            continue
+        return item
+    raise ValueError("Не нашёл совпадения на YouTube. Попробуйте /play с названием трека.")
+
+
 def extract(query, stream):
     target = normalize(query)
+    song = song_info(target) if target.startswith("https://song.link/") else None
+    if song:
+        target = f"ytsearch5:{song[1]} {song[0]} audio"
     soundcloud = target.startswith(("scsearch1:", "https://soundcloud.com/"))
     options = dict(quiet=True, logger=Quiet(), noplaylist=True, cachedir=False,
                    socket_timeout=12, retries=1, extractor_retries=1,
                    js_runtimes={"node": {"path": str(Path(nodejs_wheel.__file__).parent / "bin" / "node")}},
                    format="bestaudio" if soundcloud else "bestaudio[protocol=https]/best[protocol=https]",
                    extract_flat=False if stream else "in_playlist")
+    if not soundcloud:
+        options["source_address"] = "0.0.0.0"
     with yt_dlp.YoutubeDL(options) as dl:
-        data = dl.extract_info(target, download=False)
+        try:
+            data = dl.extract_info(target, download=False)
+        except yt_dlp.utils.DownloadError as error:
+            raise SourceError("SoundCloud" if soundcloud else "YouTube", error) from None
         if "entries" in data:
+            if song:
+                selected = select_recording(data["entries"], *song)
+                return extract("https://youtu.be/" + selected["id"], stream)
             data = next(iter(data["entries"]), None)
         if not data:
             raise ValueError("Ничего не найдено.")
@@ -136,10 +250,11 @@ async def wait_voice(voice):
 
 
 def audio(url):
-    return OpusStream(
-        url, executable=imageio_ffmpeg.get_ffmpeg_exe(), stderr=subprocess.DEVNULL,
-        before_options="-nostdin -rw_timeout 15000000 -reconnect 1 -reconnect_delay_max 4",
-        options="-vn -threads 1 -frame_duration 20 -page_duration 20000 -flush_packets 1", bitrate=96)
+    with open(os.devnull, "wb") as sink:
+        return OpusStream(
+            url, executable=imageio_ffmpeg.get_ffmpeg_exe(), stderr=sink,
+            before_options="-nostdin -rw_timeout 15000000 -reconnect 1 -reconnect_delay_max 4",
+            options="-vn -threads 1 -frame_duration 20 -page_duration 20000 -flush_packets 1", bitrate=96)
 
 
 def favorites(user, track=None, page=0):
@@ -229,6 +344,7 @@ class Player:
                 self.repeat = False
                 log.warning("Playback failed (%s)", type(exc).__name__)
                 try:
-                    await send(f"Не удалось воспроизвести «{self.current.title}». Попробуйте поиск по названию через sc: или yt:.")
+                    reason = str(exc) if isinstance(exc, SourceError) else "Ошибка воспроизведения."
+                    await send(f"«{self.current.title}» — {reason} Попробуйте /play с названием трека.")
                 except discord.HTTPException:
                     pass

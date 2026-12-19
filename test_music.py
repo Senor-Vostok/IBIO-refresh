@@ -172,3 +172,33 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(task.done())
         state.can_encrypt = True
         await asyncio.wait_for(task, 1)
+
+    def test_share_links(self):
+        song = "0VjIjW4GlUZAMYd2vXMi3b"
+        for link in ["spotify:track:" + song, "https://open.spotify.com/intl-ru/track/" + song + "?si=1"]:
+            self.assertEqual(normalize(link), "https://song.link/s/" + song)
+        for link in ["music.yandex.ru/track/60292250", "https://music.yandex.ru/album/11/track/60292250?x=1"]:
+            self.assertEqual(normalize(link), "https://song.link/ya/60292250")
+        for link in ["https://open.spotify.com/playlist/" + song, "https://music.yandex.ru/track/1/../../",
+                     "https://song.link/s/" + song, "https://open.spotify.com.evil/track/" + song]:
+            with self.assertRaises(ValueError):
+                normalize(link)
+
+    def test_match(self):
+        import music
+        entries = [{"title": "Cheel - Blue Dream remix"}, {"title": "Blue Dream", "channel": "Cheel - Topic"}]
+        self.assertIs(music.select_recording(entries, "Blue Dream", "Cheel"), entries[1])
+        with self.assertRaises(ValueError):
+            music.select_recording(entries, "Blue Dream", "Someone Else")
+
+    def test_direct_video(self):
+        import music
+        with patch("music.yt_dlp.YoutubeDL") as client:
+            client.return_value.__enter__.return_value.extract_info.return_value = {
+                "id": "abcdefghijk", "title": "Song", "url": "https://a.googlevideo.com/audio"}
+            track = music.extract("https://youtu.be/abcdefghijk", False)
+            self.assertEqual(client.call_args.args[0]["source_address"], "0.0.0.0")
+            self.assertTrue(track.stream_url)
+            client.return_value.__enter__.return_value.extract_info.side_effect = music.yt_dlp.utils.DownloadError("HTTP 429")
+            with self.assertRaisesRegex(music.SourceError, "ограничил"):
+                music.extract("https://youtu.be/abcdefghijk", False)
