@@ -203,3 +203,22 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             client.return_value.__enter__.return_value.extract_info.side_effect = music.yt_dlp.utils.DownloadError("HTTP 429")
             with self.assertRaisesRegex(music.SourceError, "ограничил"):
                 music.extract("https://youtu.be/abcdefghijk", False)
+
+    def test_voice_dependencies(self):
+        from importlib.metadata import version
+        import davey
+        self.assertEqual(version("discord.py"), "2.7.1")
+        self.assertEqual(version("davey"), "0.1.7")
+        self.assertTrue(hasattr(davey.DaveSession, "ready"))
+
+    async def test_voice_timeout(self):
+        import music
+        with patch("music.resolve"), patch("music.audio") as audio, \
+                patch("music.wait_voice", side_effect=music.VoiceTimeout("Голосовой канал")):
+            await self.add()
+            await asyncio.wait_for(self.p.task, 2)
+            self.voice.play.assert_not_called()
+            self.assertIn("Голосовой канал", self.send.await_args.args[0])
+            self.assertNotIn("названием", self.send.await_args.args[0])
+            audio.return_value.cleanup.assert_called_once()
+            self.voice.disconnect.assert_awaited_once()

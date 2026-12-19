@@ -242,12 +242,18 @@ class OpusStream(discord.FFmpegOpusAudio):
         return super().read()
 
 
+class VoiceTimeout(TimeoutError):
+    pass
+
+
 async def wait_voice(voice):
     state = voice._connection
-    if state.dave_protocol_version:
+    try:
         async with asyncio.timeout(6):
-            while not state.can_encrypt:
+            while state.dave_protocol_version and not state.can_encrypt:
                 await asyncio.sleep(0.05)
+    except TimeoutError as error:
+        raise VoiceTimeout("Discord не завершил настройку голосового соединения. Повторите /play.") from error
     log.info("Voice ready, DAVE version %s", state.dave_protocol_version)
 
 
@@ -346,7 +352,12 @@ class Player:
                 self.repeat = False
                 log.warning("Playback failed (%s)", type(exc).__name__)
                 try:
-                    reason = str(exc) if isinstance(exc, SourceError) else "Ошибка воспроизведения."
-                    await send(f"«{self.current.title}» — {reason} Попробуйте /play с названием трека.")
+                    if isinstance(exc, VoiceTimeout):
+                        reason = str(exc)
+                    elif isinstance(exc, SourceError):
+                        reason = f"{exc} Попробуйте /play с названием трека."
+                    else:
+                        reason = "Не удалось воспроизвести трек. Попробуйте /play ещё раз."
+                    await send(f"«{self.current.title}» — {reason}")
                 except discord.HTTPException:
                     pass
