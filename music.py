@@ -28,13 +28,22 @@ class Track:
 def normalize(query):
     query = query.strip()
     if not query or len(query) > 400:
-        raise ValueError("Введите название или ссылку YouTube до 400 символов.")
+        raise ValueError("Введите название или ссылку YouTube или SoundCloud до 400 символов.")
     if query.startswith(("youtu.be/", "youtube.com/", "www.youtube.com/")):
         query = "https://" + query
     if "://" not in query:
-        return "ytsearch1:" + query
+        provider = os.getenv("IBIO_SEARCH", "yt")
+        if query[:3].lower() in ("sc:", "yt:"):
+            provider, query = query[:2].lower(), query[3:].strip()
+        if not query or provider not in ("sc", "yt"):
+            raise ValueError("Укажите название после sc: или yt:")
+        return provider + "search1:" + query
     parts = urlsplit(query)
     path = parts.path.strip("/").split("/")
+    if parts.hostname in ("soundcloud.com", "www.soundcloud.com", "m.soundcloud.com"):
+        if len(path) != 2 or not all(re.fullmatch(r"[a-zA-Z0-9_-]+", item) for item in path):
+            raise ValueError("Нужна ссылка на один трек SoundCloud.")
+        return "https://soundcloud.com/" + "/".join(path)
     video = ""
     if parts.hostname == "youtu.be":
         video = path[0]
@@ -44,7 +53,7 @@ def normalize(query):
         elif len(path) == 2 and path[0] in ("shorts", "live", "embed"):
             video = path[1]
     if not re.fullmatch(r"[a-zA-Z0-9_-]{11}", video):
-        raise ValueError("Нужна ссылка на одно видео YouTube или название трека.")
+        raise ValueError("Нужна ссылка на одно видео YouTube, трек SoundCloud или название трека.")
     return "https://www.youtube.com/watch?v=" + video
 
 
@@ -55,22 +64,28 @@ class Quiet:
 
 
 def extract(query, stream):
+    target = normalize(query)
+    soundcloud = target.startswith(("scsearch1:", "https://soundcloud.com/"))
     options = dict(quiet=True, logger=Quiet(), noplaylist=True, cachedir=False,
                    socket_timeout=12, retries=1, extractor_retries=1,
                    js_runtimes={"node": {"path": str(Path(nodejs_wheel.__file__).parent / "bin" / "node")}},
-                   format="bestaudio[protocol=https]/best[protocol=https]",
+                   format="bestaudio" if soundcloud else "bestaudio[protocol=https]/best[protocol=https]",
                    extract_flat=False if stream else "in_playlist")
     with yt_dlp.YoutubeDL(options) as dl:
-        data = dl.extract_info(normalize(query), download=False)
+        data = dl.extract_info(target, download=False)
         if "entries" in data:
             data = next(iter(data["entries"]), None)
         if not data:
             raise ValueError("Ничего не найдено.")
         if stream:
             url = data["url"]
-            if not (urlsplit(url).hostname or "").endswith(".googlevideo.com"):
+            parsed = urlsplit(url)
+            domains = (".sndcdn.com", ".soundcloud.cloud", ".soundcloud.com") if soundcloud else (".googlevideo.com",)
+            if parsed.scheme != "https" or not (parsed.hostname or "").endswith(domains):
                 raise ValueError("Недоступный источник аудио.")
             return url
+        if soundcloud:
+            return Track(normalize(data["webpage_url"]), data["title"][:150])
         return Track(normalize("https://youtu.be/" + data["id"]), data["title"][:150])
 
 
@@ -163,6 +178,6 @@ class Player:
                 self.repeat = False
                 log.warning("Playback failed (%s)", type(exc).__name__)
                 try:
-                    await send(f"Не удалось воспроизвести «{self.current.title}». Проверьте доступность видео.")
+                    await send(f"Не удалось воспроизвести «{self.current.title}». Попробуйте поиск по названию через sc: или yt:.")
                 except discord.HTTPException:
                     pass

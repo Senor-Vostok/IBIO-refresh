@@ -66,7 +66,7 @@ async def add(i, query):
     await i.followup.send(f"В очереди · **{discord.utils.escape_markdown(track.title)}**", view=Panel())
 
 
-@tree.command(description="Добавить трек по названию или ссылке YouTube")
+@tree.command(description="Добавить трек по названию или ссылке YouTube или SoundCloud")
 @app_commands.guild_only()
 async def play(i: discord.Interaction, url: str):
     await add(i, url)

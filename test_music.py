@@ -11,6 +11,17 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     def test_commands(self):
         self.assertEqual({c.name for c in IBIO.tree.get_commands()}, {"play", "dis", "favorites", "panel"})
 
+    def test_soundcloud(self):
+        with patch.dict("os.environ", IBIO_SEARCH="sc"):
+            self.assertEqual(normalize("song"), "scsearch1:song")
+            self.assertEqual(normalize("yt: song"), "ytsearch1:song")
+        self.assertEqual(normalize("sc: song"), "scsearch1:song")
+        url = "https://soundcloud.com/artist/track"
+        self.assertEqual(normalize(url + "?si=abc"), url)
+        with self.assertRaises(ValueError):
+            normalize(url + "/more")
+
+    @patch.dict("os.environ", IBIO_SEARCH="yt")
     def test_inputs(self):
         self.assertEqual(normalize(" name "), "ytsearch1:name")
         self.assertEqual(normalize("https://youtu.be/abcdefghijk?t=42"),

@@ -11,6 +11,7 @@ User=ibio
 WorkingDirectory=/opt/ibio
 EnvironmentFile=/etc/ibio.env
 Environment=IBIO_DB=/var/lib/ibio/favorites.db
+Environment=IBIO_SEARCH=sc
 Environment=OPENBLAS_NUM_THREADS=1
 ExecStart=/opt/ibio/.venv/bin/python -B IBIO.py
 Restart=on-failure
