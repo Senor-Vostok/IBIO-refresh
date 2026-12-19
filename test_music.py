@@ -198,6 +198,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
                 "id": "abcdefghijk", "title": "Song", "url": "https://a.googlevideo.com/audio"}
             track = music.extract("https://youtu.be/abcdefghijk", False)
             self.assertEqual(client.call_args.args[0]["source_address"], "0.0.0.0")
+            self.assertTrue(client.call_args.args[0]["format"].startswith("bestaudio[protocol^=m3u8]/"))
             self.assertTrue(track.stream_url)
             client.return_value.__enter__.return_value.extract_info.side_effect = music.yt_dlp.utils.DownloadError("HTTP 429")
             with self.assertRaisesRegex(music.SourceError, "ограничил"):

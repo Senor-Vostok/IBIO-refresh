@@ -180,7 +180,9 @@ def extract(query, stream):
     options = dict(quiet=True, logger=Quiet(), noplaylist=True, cachedir=False,
                    socket_timeout=12, retries=1, extractor_retries=1,
                    js_runtimes={"node": {"path": str(Path(nodejs_wheel.__file__).parent / "bin" / "node")}},
-                   format="bestaudio" if soundcloud else "bestaudio[protocol=https]/best[protocol=https]",
+                   format="bestaudio" if soundcloud else (
+                       "bestaudio[protocol^=m3u8]/bestaudio[protocol=https]/"
+                       "best[protocol^=m3u8][height<=360]/best[protocol=https]"),
                    extract_flat=False if stream else "in_playlist")
     if not soundcloud:
         options["source_address"] = "0.0.0.0"
