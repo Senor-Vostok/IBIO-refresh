@@ -23,6 +23,8 @@ slots = asyncio.Semaphore(2)
 class Track:
     url: str
     title: str
+    duration: int = 0
+    cover: str = ""
 
 
 def normalize(query):
@@ -84,9 +86,11 @@ def extract(query, stream):
             if parsed.scheme != "https" or not (parsed.hostname or "").endswith(domains):
                 raise ValueError("Недоступный источник аудио.")
             return url
-        if soundcloud:
-            return Track(normalize(data["webpage_url"]), data["title"][:150])
-        return Track(normalize("https://youtu.be/" + data["id"]), data["title"][:150])
+        link = data["webpage_url"] if soundcloud else "https://youtu.be/" + data["id"]
+        covers = [data.get("thumbnail")] + [
+            t.get("url") for t in reversed(data.get("thumbnails") or [])]
+        cover = next((u for u in covers if u and u.startswith("https://") and len(u) < 2048), "")
+        return Track(normalize(link), data["title"][:150], int(data.get("duration") or 0), cover)
 
 
 async def resolve(query, stream=False):
@@ -114,6 +118,7 @@ def favorites(user, track=None, page=0):
 
 class Player:
     def __init__(self):
+        self.changed = lambda: None
         self.lock = asyncio.Lock()
         self.queue = deque()
         self.current = None
@@ -145,6 +150,7 @@ class Player:
         self.current = self.task = None
         self.repeat = False
         self.queue.clear()
+        self.changed()
         if voice:
             await voice.disconnect(force=True)
 
@@ -155,6 +161,7 @@ class Player:
                     await self.disconnect()
                     return
                 self.current, send = self.queue.popleft()
+                self.changed()
             try:
                 url = await resolve(self.current.url, True)
                 loop = asyncio.get_running_loop()
@@ -169,6 +176,7 @@ class Player:
                 except Exception:
                     source.cleanup()
                     raise
+                self.changed()
                 error = await done
                 if error:
                     raise error

@@ -80,3 +80,60 @@ class Tests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(self.p.current)
             self.assertIsNone(self.p.voice)
             self.assertFalse(self.p.queue)
+
+    async def test_empty_panel_and_modal(self):
+        view = IBIO.Panel(self.p)
+        self.assertTrue(view.pause.disabled)
+        self.assertFalse(view.search.disabled)
+        self.assertEqual(len(view.to_components()), 2)
+        self.assertEqual(IBIO.Search().query.max_length, 400)
+        self.assertIn("Добавить", IBIO.card(self.p).description)
+
+    async def test_paused_panel(self):
+        self.p.voice = self.voice
+        self.voice.is_paused.return_value = True
+        self.p.current = Track("https://soundcloud.com/user/song", "Song", 3661, "https://example.com/art")
+        self.p.repeat = True
+        self.p.queue.extend((Track("url", str(n)), self.send) for n in range(50))
+        card = IBIO.card(self.p)
+        self.assertIn("1:01:01", card.description)
+        self.assertEqual(card.thumbnail.url, self.p.current.cover)
+        self.assertEqual(len(card.fields[0].value.splitlines()), 3)
+        view = IBIO.Panel(self.p)
+        self.assertEqual(view.pause.label, "Продолжить")
+        self.assertFalse(view.queue.disabled)
+        self.assertEqual(view.repeat.style, IBIO.discord.ButtonStyle.success)
+
+    async def test_follow_queue(self):
+        board = IBIO.Board()
+        msg = Mock(channel=self.channel, edit=AsyncMock(), jump_url="link")
+        self.channel.send = AsyncMock(return_value=msg)
+        await board.show(self.p, self.channel)
+        await board.show(self.p, self.channel)
+        self.channel.send.assert_awaited_once()
+        self.p.voice = self.voice
+        self.p.current = self.track
+        self.p.changed()
+        self.p.changed()
+        await board.pending
+        self.assertEqual(msg.edit.await_count, 2)
+        self.assertEqual(msg.edit.await_args.kwargs["embed"].title, "test")
+
+    async def test_queue_pages(self):
+        self.p.queue.extend((Track("url", f"Song {n}"), self.send) for n in range(50))
+        interaction = Mock(response=AsyncMock())
+        with patch("IBIO.access", return_value=(self.p, self.channel)):
+            await IBIO.queue_page(interaction, 4)
+            kwargs = interaction.response.send_message.await_args.kwargs
+            self.assertTrue(kwargs["ephemeral"])
+            self.assertIn("Song 49", kwargs["embed"].description)
+            self.assertEqual(len(kwargs["view"].children), 1)
+            self.p.queue.clear()
+            await kwargs["view"].children[0].callback(interaction)
+            self.assertIn("нет", interaction.response.edit_message.await_args.kwargs["embed"].description)
+
+    async def test_plain_panel(self):
+        self.channel.permissions_for.return_value.embed_links = False
+        payload = IBIO.presentation(self.p, self.channel)
+        self.assertIsNone(payload["embed"])
+        self.assertIn("Добавить", payload["content"])
