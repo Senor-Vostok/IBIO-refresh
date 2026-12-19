@@ -42,6 +42,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         self.p = Player()
         self.channel = Mock()
         self.voice = Mock(channel=self.channel, disconnect=AsyncMock())
+        self.voice._connection.dave_protocol_version = 0
         self.channel.connect = AsyncMock(return_value=self.voice)
         self.send = AsyncMock()
         self.track = Track("url", "test")
@@ -73,7 +74,7 @@ class Tests(unittest.IsolatedAsyncioTestCase):
     async def test_clear(self):
         with patch("music.resolve"), patch("music.audio"):
             await self.add()
-            await asyncio.sleep(0)
+            await asyncio.sleep(0.03)
             with self.assertRaises(ValueError):
                 await self.p.enqueue(Mock(), self.track, self.send)
             await self.p.clear()
@@ -137,3 +138,37 @@ class Tests(unittest.IsolatedAsyncioTestCase):
         payload = IBIO.presentation(self.p, self.channel)
         self.assertIsNone(payload["embed"])
         self.assertIn("Добавить", payload["content"])
+
+    async def test_prepared_audio(self):
+        import music
+        with patch.object(music.OpusStream, "__init__", return_value=None), \
+                patch.object(music.OpusStream, "cleanup"), \
+                patch.object(music.discord.FFmpegOpusAudio, "read",
+                             side_effect=[b"OpusHead", b"OpusTags", b"first", b"second"]):
+            source = music.OpusStream()
+            source.cleanup = Mock()
+            source.prime()
+            self.assertEqual(source.read(), b"first")
+            self.assertEqual(source.read(), b"second")
+
+    async def test_fresh_stream(self):
+        import music
+        self.track = Track("url", "song", stream_url="cached", valid_until=music.time.monotonic()+30)
+        with patch("music.resolve") as resolve, patch("music.audio") as audio:
+            self.voice.play.side_effect = lambda src, after: after(None)
+            await self.add()
+            await asyncio.wait_for(self.p.task, 2)
+            resolve.assert_not_awaited()
+            audio.assert_called_once_with("cached")
+            audio.return_value.prime.assert_called_once()
+
+    async def test_voice_readiness(self):
+        import music
+        state = self.voice._connection
+        state.dave_protocol_version = 1
+        state.can_encrypt = False
+        task = asyncio.create_task(music.wait_voice(self.voice))
+        await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        state.can_encrypt = True
+        await asyncio.wait_for(task, 1)

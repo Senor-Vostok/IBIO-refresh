@@ -4,9 +4,10 @@ import os
 import re
 import sqlite3
 import subprocess
+import time
 from collections import deque
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import parse_qs, urlsplit
 
 import discord
@@ -25,6 +26,8 @@ class Track:
     title: str
     duration: int = 0
     cover: str = ""
+    stream_url: str = field(default="", repr=False, compare=False)
+    valid_until: float = field(default=0, repr=False, compare=False)
 
 
 def normalize(query):
@@ -79,30 +82,64 @@ def extract(query, stream):
             data = next(iter(data["entries"]), None)
         if not data:
             raise ValueError("Ничего не найдено.")
-        if stream:
+        url = ""
+        if stream or target.startswith("https://"):
             url = data["url"]
             parsed = urlsplit(url)
             domains = (".sndcdn.com", ".soundcloud.cloud", ".soundcloud.com") if soundcloud else (".googlevideo.com",)
             if parsed.scheme != "https" or not (parsed.hostname or "").endswith(domains):
                 raise ValueError("Недоступный источник аудио.")
-            return url
+            if stream:
+                return url
         link = data["webpage_url"] if soundcloud else "https://youtu.be/" + data["id"]
         covers = [data.get("thumbnail")] + [
             t.get("url") for t in reversed(data.get("thumbnails") or [])]
         cover = next((u for u in covers if u and u.startswith("https://") and len(u) < 2048), "")
-        return Track(normalize(link), data["title"][:150], int(data.get("duration") or 0), cover)
+        return Track(normalize(link), data["title"][:150], int(data.get("duration") or 0), cover,
+                     url, time.monotonic() + 60)
 
 
 async def resolve(query, stream=False):
     async with slots:
-        return await asyncio.to_thread(extract, query, stream)
+        start = time.monotonic()
+        result = await asyncio.to_thread(extract, query, stream)
+        log.info("Resolved %s in %.2fs", "stream" if stream else "track", time.monotonic() - start)
+        return result
+
+
+class OpusStream(discord.FFmpegOpusAudio):
+    first = None
+
+    def prime(self):
+        # Ogg headers are metadata, not frames for Discord's voice transport.
+        frame = super().read()
+        while frame.startswith((b"OpusHead", b"OpusTags")):
+            frame = super().read()
+        if not frame:
+            raise RuntimeError("Empty audio stream")
+        self.first = frame
+
+    def read(self):
+        if self.first is not None:
+            frame, self.first = self.first, None
+            return frame
+        return super().read()
+
+
+async def wait_voice(voice):
+    state = voice._connection
+    if state.dave_protocol_version:
+        async with asyncio.timeout(6):
+            while not state.can_encrypt:
+                await asyncio.sleep(0.05)
+    log.info("Voice ready, DAVE version %s", state.dave_protocol_version)
 
 
 def audio(url):
-    return discord.FFmpegOpusAudio(
+    return OpusStream(
         url, executable=imageio_ffmpeg.get_ffmpeg_exe(), stderr=subprocess.DEVNULL,
         before_options="-nostdin -rw_timeout 15000000 -reconnect 1 -reconnect_delay_max 4",
-        options="-vn -threads 1", bitrate=96)
+        options="-vn -threads 1 -frame_duration 20 -page_duration 20000 -flush_packets 1", bitrate=96)
 
 
 def favorites(user, track=None, page=0):
@@ -133,7 +170,7 @@ class Player:
             if self.voice and self.voice.channel != channel:
                 raise ValueError("Бот занят в другом канале.")
             if not self.voice:
-                self.voice = await channel.connect(timeout=15, reconnect=False)
+                self.voice = await channel.connect(timeout=15, reconnect=False, self_deaf=True)
             self.queue.append((track, send))
             if not self.task:
                 self.task = asyncio.create_task(self.run())
@@ -163,7 +200,10 @@ class Player:
                 self.current, send = self.queue.popleft()
                 self.changed()
             try:
-                url = await resolve(self.current.url, True)
+                start = time.monotonic()
+                url = self.current.stream_url if start < self.current.valid_until else ""
+                if not url:
+                    url = await resolve(self.current.url, True)
                 loop = asyncio.get_running_loop()
                 done = loop.create_future()
 
@@ -172,8 +212,11 @@ class Player:
 
                 source = audio(url)
                 try:
+                    await asyncio.wait_for(asyncio.to_thread(source.prime), timeout=15)
+                    await wait_voice(self.voice)
                     self.voice.play(source, after=finish)
-                except Exception:
+                    log.info("Started audio in %.2fs", time.monotonic() - start)
+                except BaseException:
                     source.cleanup()
                     raise
                 self.changed()
